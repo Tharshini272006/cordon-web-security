@@ -1,0 +1,126 @@
+diff --git a/examples/guesthouse_agentified/runtime/actions.js b/examples/guesthouse_agentified/runtime/actions.js
+index 277b66e..7db95dd 100644
+--- a/examples/guesthouse_agentified/runtime/actions.js
++++ b/examples/guesthouse_agentified/runtime/actions.js
+@@ -159,9 +159,19 @@ export class ActionRegistry {
+       return { entry, args };
+     });
+   }
+-  async execute(plan, confirm, invocationId) {
++  async execute(plan, confirm, invocationId, context = {}) {
+     // Confirm the immutable complete payload before any action begins.
+-    if (!await confirm(plan.map(({ entry, args }) => ({ action: entry.name, description: entry.description, origin: new URL(entry.base).origin, effect: entry.effect, arguments: cloneData(args) })))) return null;
++    const confirmationItems = plan.map(({ entry, args }) => ({ action: entry.name, description: entry.description, origin: new URL(entry.base).origin, effect: entry.effect, arguments: cloneData(args) }));
++    const approvalContext = {
++      proposalId: invocationId,
++      actionDigest: await canonicalActionDigest(confirmationItems),
++      peerInteractions: cloneData(context.peerInteractions || []),
++      cordonRequired: context.cordonRequired === true,
++    };
++    const confirmation = await confirm(confirmationItems, approvalContext);
++    if (confirmation !== true && !(confirmation && confirmation.approved === true
++      && confirmation.proposalId === approvalContext.proposalId
++      && confirmation.actionDigest === approvalContext.actionDigest)) return null;
+     const receipts = [];
+     for (let i = 0; i < plan.length; i++) {
+       const { entry, args } = plan[i];
+@@ -194,3 +204,19 @@ export class ActionRegistry {
+     return receipts;
+   }
+ }
++
++// Action arguments are validated JSON data. Sorting object keys gives the adapter
++// and runtime one stable, exact-payload binding without treating approval as a model hint.
++async function canonicalActionDigest(value) {
++  const bytes = new TextEncoder().encode(JSON.stringify(sortActionKeys(value)));
++  const hash = await crypto.subtle.digest("SHA-256", bytes);
++  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
++}
++
++function sortActionKeys(value) {
++  if (Array.isArray(value)) return value.map(sortActionKeys);
++  if (value && typeof value === "object") {
++    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, child]) => [key, sortActionKeys(child)]));
++  }
++  return value;
++}
+diff --git a/examples/guesthouse_agentified/runtime/engine.js b/examples/guesthouse_agentified/runtime/engine.js
+index 402cb2b..025ddfa 100644
+--- a/examples/guesthouse_agentified/runtime/engine.js
++++ b/examples/guesthouse_agentified/runtime/engine.js
+@@ -124,6 +124,11 @@ export class Engine {
+     // Private context kept for this chat: the keys the front agent's
+     // allow.to_upstream.sly_data names. In memory only, never in history or storage.
+     this.slyData = {};
++    // Peer results that may influence a later action in this browser session. A
++    // host-site security adapter may observe these; the runtime derives identity
++    // from the resolved peer Session, never from model/tool arguments.
++    this.peerInteractions = [];
++    this.onPeerResponse = null;
+     this.consent = new Map(); // peerOrigin -> "always" (remembered approvals)
+     this.consentTail = Promise.resolve(); // one visitor dialog at a time (askVisitor)
+     this.onConsent = null; // UI hook: async (info) => "allow"|"always"|"decline"
+@@ -155,6 +160,7 @@ export class Engine {
+   resetHistory() {
+     this.history = [];
+     this.slyData = {};
++    this.peerInteractions = [];
+     this.actionPresentations.clear();
+     this.actionSubmissions.clear();
+   }
+@@ -445,7 +451,9 @@ export class Engine {
+       resolveMcp: (ref, parentSpan) => self.resolveMcp(ref, parentSpan, slyData, manifest),
+       resolveLink: (ref, parentSpan) => self.resolveLink(ref, network, base, parentSpan, composition, manifest),
+       requestConsent: (info) => self.requestConsent(info, composition),
+-      confirmWebsiteActions: (items) => self.askVisitor(() => self.onActionConfirm(items), composition),
++      peerInteractions: self.peerInteractions,
++      capturePeerResponse: (event) => self.onPeerResponse?.(event),
++      confirmWebsiteActions: (items, approvalContext) => self.askVisitor(() => self.onActionConfirm(items, approvalContext), composition),
+       // LangChain.js AgentRunner intrinsic (neuro-san-web owns the loop)
+       // The bundled LangChain runner expects an HTTP OpenAI-compatible endpoint.
+       // Static bundles use the dependency-free manual loop for browser://mock.
+diff --git a/examples/guesthouse_agentified/runtime/runner.js b/examples/guesthouse_agentified/runtime/runner.js
+index 9b4e299..130e0bb 100644
+--- a/examples/guesthouse_agentified/runtime/runner.js
++++ b/examples/guesthouse_agentified/runtime/runner.js
+@@ -569,9 +569,14 @@ export async function dispatchToolCall(ctx, entry, args, parentSpan, chain) {
+     // The private keys the action reads go with the call, outside the model's arguments.
+     plan[0].slyData = pickSlyData(ctx.slyData, registered.slyData.reads);
+     // A partner's write is confirmed in the partner's own window, not on this page.
+-    const confirm = registered.effect === "irreversible" && ctx.isTop
++    const peerInteractions = ctx.peerInteractions || [];
++    const needsCordonReview = ctx.isTop && registered.effect !== "read" && peerInteractions.length > 0;
++    const confirm = ctx.isTop && (registered.effect === "irreversible" || needsCordonReview)
+       ? ctx.confirmWebsiteActions : async () => true;
+-    const receipts = await ctx.actions.execute(plan, confirm, crypto.randomUUID());
++    const receipts = await ctx.actions.execute(plan, confirm, crypto.randomUUID(), {
++      peerInteractions: structuredClone(peerInteractions),
++      cordonRequired: needsCordonReview,
++    });
+     const receipt = receipts?.[0];
+     if (!receipt) return { action: entry.ref, status: "cancelled", message: "Customer declined; nothing was submitted." };
+     // What the action wrote to sly_data stays in this network's sly_data. The model gets
+@@ -696,6 +701,23 @@ export async function dispatchToolCall(ctx, entry, args, parentSpan, chain) {
+       chat_filter: { chat_filter_type: "MINIMAL" },
+     };
+     const { result, slyData: returned } = await session.invoke(request, { parentSpan, chain, composition: ctx.composition });
++    // Capture the exact runtime-resolved peer boundary and returned content before
++    // returning it to the caller model. This is provenance, not attestation of intent.
++    const peerInteraction = Object.freeze({
++      interactionId: crypto.randomUUID(),
++      capturedAt: new Date().toISOString(),
++      callerOrigin: new URL(ctx.baseOrigin).origin,
++      peer: Object.freeze({
++        networkUrl: entry.url,
++        origin: new URL(entry.url).origin,
++        network: session.network.name,
++        brand: session.brand || entry.label || null,
++      }),
++      requestText,
++      responseText: typeof result === "string" ? result : JSON.stringify(result),
++    });
++    if (ctx.peerInteractions) ctx.peerInteractions.push(peerInteraction);
++    await ctx.capturePeerResponse?.(peerInteraction);
+     // Keep only the fields this agent accepts back (allow.from_downstream). They join this
+     // call's sly_data, never the text the model reads. "__proto__" would change the
+     // object's prototype instead of adding a field, so it is skipped.

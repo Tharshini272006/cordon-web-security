@@ -1,0 +1,1 @@
+export { ProtectedAreaPage as default } from "./protected-app"

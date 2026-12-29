@@ -1,0 +1,1 @@
+export { ArchitecturePage as default } from "./public-site"

@@ -2,3 +2,4 @@
 dist/
 .env
 .env.local
+frontend/.local-agentic-web-mvp/
