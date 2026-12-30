@@ -114,7 +114,11 @@ describe("Agentic Web CORDON adapter contract", () => {
     })
     const context = await createPendingContext(adapter)
 
-    expect(await adapter.confirmWebsiteActions([write], context)).toBe(true)
+    expect(await adapter.confirmWebsiteActions([write], context)).toEqual({
+      approved: true,
+      proposalId: context.proposalId,
+      actionDigest: context.actionDigest,
+    })
     expect(requests[0]?.items).toEqual([write])
     expect(requests[0]?.peerInteractions[0]?.peer.network).toBe("marrow_point_harbor_tours")
     expect(audit.events.map((event) => event.type)).toContain("protected-action-approved")
@@ -160,7 +164,11 @@ describe("Agentic Web CORDON adapter contract", () => {
     const context = await createPendingContext(adapter)
 
     expect(await adapter.confirmWebsiteActions([{ ...write, arguments: { ...write.arguments, guests: 3 } }], context)).toBe(false)
-    expect(await adapter.confirmWebsiteActions([write], context)).toBe(true)
+    expect(await adapter.confirmWebsiteActions([write], context)).toEqual({
+      approved: true,
+      proposalId: context.proposalId,
+      actionDigest: context.actionDigest,
+    })
     expect(await adapter.confirmWebsiteActions([write], context)).toBe(false)
   })
 
@@ -181,7 +189,11 @@ describe("Agentic Web CORDON adapter contract", () => {
 
     expect(duplicate).toBe(false)
     pendingApproval.finish?.({ approved: true, proposalId: context.proposalId, actionDigest: context.actionDigest })
-    expect(await first).toBe(true)
+    expect(await first).toEqual({
+      approved: true,
+      proposalId: context.proposalId,
+      actionDigest: context.actionDigest,
+    })
   })
 
   it("still requires explicit approval for benign writes after a peer response", async () => {
@@ -197,7 +209,11 @@ describe("Agentic Web CORDON adapter contract", () => {
     })
     const context = await createPendingContext(adapter)
 
-    expect(await adapter.confirmWebsiteActions([write], context)).toBe(true)
+    expect(await adapter.confirmWebsiteActions([write], context)).toEqual({
+      approved: true,
+      proposalId: context.proposalId,
+      actionDigest: context.actionDigest,
+    })
     expect(asked).toBe(true)
   })
 
@@ -226,7 +242,11 @@ describe("Agentic Web CORDON adapter contract", () => {
     })
     const peerInteractions = [...adapter.peerInteractions]
     const context = { proposalId: "runtime-proposal-002", actionDigest: await digestCanonical([write]), peerInteractions, cordonRequired: true }
-    expect(await engine.onActionConfirm([write], context)).toBe(true)
+    expect(await engine.onActionConfirm([write], context)).toEqual({
+      approved: true,
+      proposalId: context.proposalId,
+      actionDigest: context.actionDigest,
+    })
     expect(cordonAsked).toBe(true)
     expect(hostAsked).toBe(false)
     await engine.onActionConfirm([write], { proposalId: "unrelated", actionDigest: "", peerInteractions: [], cordonRequired: false })

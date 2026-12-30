@@ -100,7 +100,7 @@ export type RuntimeCordonHooks = Readonly<{
   confirmWebsiteActions: (
     items: readonly RuntimeActionItem[],
     context: RuntimeApprovalContext,
-  ) => Promise<boolean>
+  ) => Promise<RuntimeApprovalDecision | false>
 }>
 
 export type CordonPatchedAgenticWebEngine = {
@@ -172,7 +172,7 @@ export class AgenticWebCordonAdapter {
   async confirmWebsiteActions(
     items: readonly RuntimeActionItem[],
     context: RuntimeApprovalContext,
-  ): Promise<boolean> {
+  ): Promise<RuntimeApprovalDecision | false> {
     if (!items.length) return false
     if (!context.proposalId.trim()) return false
 
@@ -241,6 +241,8 @@ export class AgenticWebCordonAdapter {
       ...(!approved && decision ? { reason: "Approval receipt was absent, rejected, replayed, or bound to a different proposal." } : {}),
     })
     return approved
+      ? deepFreeze({ approved: true, proposalId: context.proposalId, actionDigest })
+      : false
   }
 
   createHooks(): RuntimeCordonHooks {

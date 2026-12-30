@@ -30,6 +30,16 @@ The patch's upstream-runtime tests were run using an explicit test-only boundary
 
 To deploy this integration, apply `agentic-web-runtime.patch` to the inspected upstream revision, install the adapter on the site's Engine after boot, and connect a real visitor review UI. Do not treat the current CORDON Vite app or the local hotel fixture as the Agentic Web host.
 
+## Reproducible End-to-End HTTP Verification
+
+From the repository root, run:
+
+```powershell
+node scripts/verify-m3-e2e.mjs
+```
+
+This script starts local ephemeral HTTP servers for the guesthouse site, the actual `harbor_tours_agentified` benign peer, a controlled local adversarial peer, and a local OpenAI-compatible SSE router test double, then verifies peer capture, CORDON dialog rejection/approval, replay protection, boolean-bypass blocking, and failure cases.
+
 ## Production blockers
 
 - No integrated Agentic Web runtime or real peer connector is present in CORDON's repository.

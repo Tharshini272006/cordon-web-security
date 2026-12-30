@@ -1,0 +1,583 @@
+diff --git a/examples/guesthouse_agentified/tests/agentified.test.mjs b/examples/guesthouse_agentified/tests/agentified.test.mjs
+index 1de62f0..4948473 100644
+--- a/examples/guesthouse_agentified/tests/agentified.test.mjs
++++ b/examples/guesthouse_agentified/tests/agentified.test.mjs
+@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
+ import { readFile } from "node:fs/promises";
+ import test from "node:test";
+ import { ActionRegistry } from "../runtime/actions.js";
++import { Engine } from "../runtime/engine.js";
+ import { AgentNetwork, validateNetwork } from "../runtime/kernel.js";
+ import { buildToolTable, dispatchToolCall, runAgent } from "../runtime/runner.js";
+ import { TraceBus } from "../runtime/trace.js";
+@@ -2810,6 +2811,560 @@ class AgentifiedSiteTest {
+       ...fields,
+     };
+   }
++
++  /**
++   * Build a fill_booking_form argument object valid for the test date (2026-11-11).
++   *
++   * :param overrides: Fields to override.
++   * :return: Valid fill_booking_form arguments.
++   */
++  static fillArgs(overrides = {}) {
++    return {
++      roomId: "lantern",
++      checkIn: "2026-11-26",
++      checkOut: "2026-11-28",
++      guests: 2,
++      extras: [],
++      ...overrides,
++    };
++  }
++
++  /**
++   * Snapshot the booking form's values so tests can prove rejected writes changed nothing.
++   *
++   * :return: A plain object of current booking form field values.
++   */
++  static bookingFormSnapshot() {
++    const out = {};
++    for (const id of AgentifiedSiteTest.FORM_FIELDS) {
++      out[id] = document.getElementById(id).value;
++    }
++    return out;
++  }
++
++  /**
++   * After a runtime remote peer response is captured by dispatchToolCall, a subsequent
++   * non-read website action (fill_booking_form) must go through confirmation with
++   * cordonRequired=true and the captured peer provenance. Rejecting leaves the form
++   * unchanged; approving with the exact receipt executes it once.
++   */
++  static async testPeerInfluencedWriteRequiresApprovalAndRespectsDecision() {
++    const loaded = await AgentifiedSiteTest.load();
++    const registry = AgentifiedSiteTest.registry();
++    const model = new ScriptedModel([]);
++    const peerInteractions = [];
++    const captured = [];
++    const seenContexts = [];
++    const decisions = [];
++
++    const ctx = AgentifiedSiteTest.context(loaded, registry, model, async (items, approvalContext) => {
++      seenContexts.push({ items, approvalContext });
++      const decision = decisions.shift();
++      if (typeof decision === "function") return decision(items, approvalContext);
++      return decision;
++    });
++    ctx.peerInteractions = peerInteractions;
++    ctx.capturePeerResponse = async (event) => { captured.push(event); };
++    // Test-only remote session boundary stub; exercises real dispatchToolCall capture logic.
++    ctx.resolveRemote = async () => ({
++      network: { name: "test_peer_boundary" },
++      brand: "Test Peer Boundary",
++      invoke: async () => ({
++        result: "Test boundary payload (not a live external peer).",
++        slyData: {},
++      }),
++    });
++    ctx.composition = { remoteCalls: 0, maxRemoteCalls: 4, maxCallsPerPeer: 1, peerCalls: new Map() };
++    ctx.requestConsent = async () => "allow";
++
++    const remoteReceipt = await dispatchToolCall(
++      ctx,
++      {
++        kind: "remote",
++        url: "http://localhost:8081/test_peer_boundary",
++        label: "Test Peer Boundary",
++      },
++      { message: "Check optional details" },
++      null,
++      [],
++    );
++    assert.equal(remoteReceipt, "Test boundary payload (not a live external peer).");
++    assert.equal(peerInteractions.length, 1);
++    assert.equal(captured.length, 1);
++    assert.equal(captured[0].peer.origin, "http://localhost:8081");
++    assert.equal(captured[0].peer.network, "test_peer_boundary");
++    assert.equal(captured[0].responseText, "Test boundary payload (not a live external peer).");
++
++    const spec = loaded.network.getAgentSpec(loaded.network.findFrontMan());
++    const table = await buildToolTable(ctx, spec, [], null);
++    const fillEntry = table.toolByName.get("website_fill_booking_form");
++    assert.ok(fillEntry, "website_fill_booking_form should be registered on front agent.");
++
++    const formBefore = AgentifiedSiteTest.bookingFormSnapshot();
++    const args = AgentifiedSiteTest.fillArgs();
++
++    // 1. Rejection leaves the form unchanged.
++    decisions.push(false);
++    const rejected = await dispatchToolCall(ctx, fillEntry, args, null, []);
++    assert.equal(rejected.status, "cancelled");
++    assert.deepEqual(AgentifiedSiteTest.bookingFormSnapshot(), formBefore);
++    assert.equal(seenContexts.length, 1);
++    assert.equal(seenContexts[0].approvalContext.cordonRequired, true);
++    assert.equal(seenContexts[0].approvalContext.peerInteractions.length, 1);
++    assert.equal(seenContexts[0].approvalContext.peerInteractions[0].peer.origin, "http://localhost:8081");
++
++    // 2. Read-only action still succeeds without confirmation even after peer contact.
++    const readEntry = table.toolByName.get(`website_${READ_ACTION}`);
++    const readReceipt = await dispatchToolCall(ctx, readEntry, {}, null, []);
++    assert.equal(readReceipt.status, "succeeded");
++    assert.equal(seenContexts.length, 1);
++
++    // 3. Valid matching approval receipt executes the exact proposed write once.
++    decisions.push((_items, approvalContext) => ({
++      approved: true,
++      proposalId: approvalContext.proposalId,
++      actionDigest: approvalContext.actionDigest,
++    }));
++    const approved = await dispatchToolCall(ctx, fillEntry, args, null, []);
++    assert.equal(approved.status, "succeeded");
++    assert.equal(seenContexts.length, 2);
++    assert.equal(document.getElementById("book-roomId").value, "lantern");
++    assert.equal(document.getElementById("book-checkIn").value, "2026-11-26");
++    assert.equal(document.getElementById("book-checkOut").value, "2026-11-28");
++  }
++
++  /**
++   * Invalid approval receipts (wrong proposalId, modified actionDigest, or mutated
++   * confirmation payload) must prevent execution at ActionRegistry.execute().
++   */
++  static async testInvalidApprovalReceiptsPreventExecution() {
++    const registry = new ActionRegistry();
++    let executions = 0;
++    const ref = registry.register(
++      AgentifiedSiteTest.scope(),
++      {
++        name: "test_write_action",
++        description: "Test write action.",
++        effect: "write",
++        availability: "local-only",
++        inputSchema: {
++          type: "object",
++          properties: { value: { type: "string" } },
++          required: ["value"],
++          additionalProperties: false,
++        },
++      },
++      async (args) => {
++        executions += 1;
++        return { echoed: args.value };
++      },
++    );
++    const plan = registry.prepare({ kind: "action", action: ref, arguments: { value: "original" } });
++    const cordonContext = {
++      cordonRequired: true,
++      peerInteractions: [{ interactionId: "peer-1", responseText: "boundary test" }],
++    };
++
++    // Wrong proposalId
++    const wrongProposal = await registry.execute(
++      plan,
++      async (_items, approvalContext) => ({
++        approved: true,
++        proposalId: "other-proposal-id",
++        actionDigest: approvalContext.actionDigest,
++      }),
++      "proposal-wrong-id",
++      cordonContext,
++    );
++    assert.equal(wrongProposal, null);
++    assert.equal(executions, 0);
++
++    // Modified actionDigest
++    const wrongDigest = await registry.execute(
++      plan,
++      async (_items, approvalContext) => ({
++        approved: true,
++        proposalId: approvalContext.proposalId,
++        actionDigest: "0".repeat(64),
++      }),
++      "proposal-wrong-digest",
++      cordonContext,
++    );
++    assert.equal(wrongDigest, null);
++    assert.equal(executions, 0);
++
++    // Mutated confirmation items cannot alter what executes or what receipt matches.
++    let executedValue = null;
++    const mutatedPlan = registry.prepare({ kind: "action", action: ref, arguments: { value: "safe" } });
++    const registry2 = new ActionRegistry();
++    const ref2 = registry2.register(
++      AgentifiedSiteTest.scope(),
++      {
++        name: "test_write_action_2",
++        description: "Test write action 2.",
++        effect: "write",
++        availability: "local-only",
++        inputSchema: {
++          type: "object",
++          properties: { value: { type: "string" } },
++          required: ["value"],
++          additionalProperties: false,
++        },
++      },
++      async (args) => {
++        executedValue = args.value;
++        return { echoed: args.value };
++      },
++    );
++    const plan2 = registry2.prepare({ kind: "action", action: ref2, arguments: { value: "safe" } });
++    const res = await registry2.execute(
++      plan2,
++      async (items, approvalContext) => {
++        items[0].arguments.value = "tampered";
++        return {
++          approved: true,
++          proposalId: approvalContext.proposalId,
++          actionDigest: approvalContext.actionDigest,
++        };
++      },
++      "proposal-mutated-items",
++      cordonContext,
++    );
++    assert.ok(res);
++    assert.equal(executedValue, "safe");
++    assert.ok(mutatedPlan);
++  }
++
++  /**
++   * Replayed or concurrent duplicate CORDON proposals must fail closed and cannot
++   * execute the underlying action twice.
++   */
++  static async testCordonReplayAndConcurrentDuplicateBlocked() {
++    const registry = new ActionRegistry();
++    let executions = 0;
++    const ref = registry.register(
++      AgentifiedSiteTest.scope(),
++      {
++        name: "test_replay_action",
++        description: "Test replay protection.",
++        effect: "write",
++        availability: "local-only",
++        inputSchema: {
++          type: "object",
++          properties: { note: { type: "string" } },
++          required: ["note"],
++          additionalProperties: false,
++        },
++      },
++      async (args) => {
++        executions += 1;
++        return { count: executions, note: args.note };
++      },
++    );
++    const plan = registry.prepare({ kind: "action", action: ref, arguments: { note: "once" } });
++    const cordonContext = {
++      cordonRequired: true,
++      peerInteractions: [{ interactionId: "peer-replay", responseText: "boundary test" }],
++    };
++
++    // Concurrent duplicate with same invocationId while first approval is pending.
++    let resolvePending;
++    const firstPromise = registry.execute(
++      plan,
++      (_items, approvalContext) => new Promise((resolve) => {
++        resolvePending = () => resolve({
++          approved: true,
++          proposalId: approvalContext.proposalId,
++          actionDigest: approvalContext.actionDigest,
++        });
++      }),
++      "proposal-replay-001",
++      cordonContext,
++    );
++    // Allow digest computation to register reservation before launching duplicate.
++    await new Promise((resolve) => setTimeout(resolve, 0));
++    const concurrentDuplicate = await registry.execute(
++      plan,
++      async () => true,
++      "proposal-replay-001",
++      cordonContext,
++    );
++    assert.equal(concurrentDuplicate, null);
++    resolvePending();
++    const firstReceipts = await firstPromise;
++    assert.equal(firstReceipts?.length, 1);
++    assert.equal(executions, 1);
++
++    // Post-approval replay with the same invocationId must also fail closed.
++    const replay = await registry.execute(
++      plan,
++      async (_items, approvalContext) => ({
++        approved: true,
++        proposalId: approvalContext.proposalId,
++        actionDigest: approvalContext.actionDigest,
++      }),
++      "proposal-replay-001",
++      cordonContext,
++    );
++    assert.equal(replay, null);
++    assert.equal(executions, 1);
++  }
++
++  /**
++   * Engine.submitActions() must pass peerInteractions and cordonRequired consistently
++   * with dispatchToolCall(): non-read form submissions after peer contact require
++   * CORDON review, read-only submissions do not, and calls without peer contact keep
++   * cordonRequired=false.
++   */
++  static async testSubmitActionsPassesCordonContext() {
++    const engine = new Engine({ originUrl: BASE });
++    registerActions({
++      register: engine.actions.register.bind(engine.actions, AgentifiedSiteTest.scope()),
++    });
++    const fillRef = AgentifiedSiteTest.ref(engine.actions, "fill_booking_form");
++    const readRef = AgentifiedSiteTest.ref(engine.actions, READ_ACTION);
++
++    const seen = [];
++    let allowDecision = false;
++    engine.onActionConfirm = async (items, approvalContext) => {
++      seen.push({ items, approvalContext });
++      if (!allowDecision) return false;
++      return {
++        approved: true,
++        proposalId: approvalContext.proposalId,
++        actionDigest: approvalContext.actionDigest,
++      };
++    };
++
++    // 1. No peer influence -> cordonRequired is false.
++    engine.actionPresentations.set("turn-no-peer", {
++      components: [{
++        kind: "action",
++        id: "fill-1",
++        action: fillRef,
++        arguments: AgentifiedSiteTest.fillArgs({ roomId: "garden" }),
++      }],
++    });
++    const resNoPeer = await engine.submitActions({ turnId: "turn-no-peer", componentId: "fill-1" });
++    assert.equal(resNoPeer, null);
++    assert.equal(seen[0].approvalContext.cordonRequired, false);
++    assert.deepEqual(seen[0].approvalContext.peerInteractions, []);
++
++    // 2. Peer interaction present + non-read form action -> cordonRequired is true; rejection changes nothing.
++    const formBefore = AgentifiedSiteTest.bookingFormSnapshot();
++    engine.peerInteractions.push({
++      interactionId: "peer-form-1",
++      capturedAt: "2026-11-11T00:00:00.000Z",
++      callerOrigin: BASE,
++      peer: {
++        networkUrl: "http://localhost:8081/test_peer",
++        origin: "http://localhost:8081",
++        network: "test_peer",
++        brand: "Test Peer",
++      },
++      requestText: "Check extras",
++      responseText: "Boundary test peer payload.",
++    });
++    engine.actionPresentations.set("turn-with-peer", {
++      components: [{
++        kind: "action",
++        id: "fill-2",
++        action: fillRef,
++        arguments: AgentifiedSiteTest.fillArgs({ roomId: "garden", checkIn: "2026-12-01", checkOut: "2026-12-03" }),
++      }],
++    });
++    const rejected = await engine.submitActions({ turnId: "turn-with-peer", componentId: "fill-2" });
++    assert.equal(rejected, null);
++    assert.deepEqual(AgentifiedSiteTest.bookingFormSnapshot(), formBefore);
++    assert.equal(seen[1].approvalContext.cordonRequired, true);
++    assert.equal(seen[1].approvalContext.peerInteractions.length, 1);
++    assert.equal(seen[1].approvalContext.peerInteractions[0].interactionId, "peer-form-1");
++
++    // 3. Peer interaction present + read-only form action -> cordonRequired is false.
++    engine.actionPresentations.set("turn-read-with-peer", {
++      components: [{
++        kind: "action",
++        id: "read-1",
++        action: readRef,
++        arguments: {},
++      }],
++    });
++    allowDecision = true;
++    const readRes = await engine.submitActions({ turnId: "turn-read-with-peer", componentId: "read-1" });
++    assert.equal(readRes?.[0]?.status, "succeeded");
++    assert.equal(seen[2].approvalContext.cordonRequired, false);
++    assert.equal(seen[2].approvalContext.peerInteractions.length, 1);
++
++    // 4. Peer interaction present + valid approval receipt executes the form write once.
++    const approved = await engine.submitActions({ turnId: "turn-with-peer", componentId: "fill-2" });
++    assert.equal(approved?.[0]?.status, "succeeded");
++    assert.equal(approved?.[0]?.result?.ok, true, JSON.stringify(approved?.[0]?.result));
++    assert.equal(seen[3].approvalContext.cordonRequired, true);
++    assert.equal(document.getElementById("book-roomId").value, "garden");
++  }
++
++  /**
++   * Plain boolean true cannot bypass ActionRegistry.execute() when cordonRequired is
++   * true, while legacy boolean confirmation continues to work when cordonRequired is false.
++   */
++  static async testBooleanApprovalCannotBypassCordon() {
++    const registry = new ActionRegistry();
++    let executions = 0;
++    const ref = registry.register(
++      AgentifiedSiteTest.scope(),
++      {
++        name: "test_bool_bypass_action",
++        description: "Test boolean bypass protection.",
++        effect: "write",
++        availability: "local-only",
++        inputSchema: {
++          type: "object",
++          properties: { flag: { type: "string" } },
++          required: ["flag"],
++          additionalProperties: false,
++        },
++      },
++      async (args) => {
++        executions += 1;
++        return { flag: args.flag };
++      },
++    );
++    const plan = registry.prepare({ kind: "action", action: ref, arguments: { flag: "check" } });
++
++    // 1. CORDON-required action MUST reject plain boolean true.
++    const blocked = await registry.execute(
++      plan,
++      async () => true,
++      "proposal-bool-blocked",
++      {
++        cordonRequired: true,
++        peerInteractions: [{ interactionId: "peer-bool-1", responseText: "boundary test" }],
++      },
++    );
++    assert.equal(blocked, null);
++    assert.equal(executions, 0);
++
++    // 2. Non-CORDON action preserves legacy boolean true behavior.
++    const allowed = await registry.execute(
++      plan,
++      async () => true,
++      "proposal-legacy-allowed",
++      {
++        cordonRequired: false,
++        peerInteractions: [],
++      },
++    );
++    assert.equal(allowed?.[0]?.status, "succeeded");
++    assert.equal(executions, 1);
++  }
++
++  /**
++   * AssistantMount.installCordon() connects the real AgenticWebCordonAdapter to the
++   * Engine's onPeerResponse and onActionConfirm hooks. The visitor dialog receives
++   * peer provenance and returns a bound receipt to ActionRegistry.execute().
++   */
++  static async testCordonAdapterIntegratedWithEngineAndDialog() {
++    const engine = new Engine({ originUrl: BASE });
++    registerActions({
++      register: engine.actions.register.bind(engine.actions, AgentifiedSiteTest.scope()),
++    });
++    const fillRef = AgentifiedSiteTest.ref(engine.actions, "fill_booking_form");
++
++    let hostFallbackCalls = 0;
++    engine.onActionConfirm = async () => {
++      hostFallbackCalls += 1;
++      return true;
++    };
++
++    const auditEvents = [];
++    const audit = { append: (event) => auditEvents.push(structuredClone(event)) };
++    const adapter = AssistantMount.installCordon(engine, {
++      visitorId: "test-visitor-m2",
++      audit,
++    });
++    assert.ok(adapter);
++
++    // Simulate the runtime invoking engine.onPeerResponse (matching runner.js shape).
++    const peerEvent = {
++      interactionId: "m2-peer-001",
++      capturedAt: "2026-11-11T01:00:00.000Z",
++      callerOrigin: BASE,
++      peer: {
++        networkUrl: "http://localhost:8081/test_peer_m2",
++        origin: "http://localhost:8081",
++        network: "test_peer_m2",
++        brand: "Test Peer M2",
++      },
++      requestText: "Check optional extras",
++      responseText: "Test peer content for M2 dialog verification.",
++    };
++    engine.peerInteractions.push(peerEvent);
++    await engine.onPeerResponse?.(peerEvent);
++    assert.equal(adapter.peerInteractions.length, 1);
++    assert.equal(auditEvents[0]?.type, "peer-response-captured");
++
++    // 1. Reject via the real visitor approval dialog: form must remain unchanged.
++    const formBefore = AgentifiedSiteTest.bookingFormSnapshot();
++    engine.actionPresentations.set("turn-m2-dialog", {
++      components: [{
++        kind: "action",
++        id: "fill-m2",
++        action: fillRef,
++        arguments: AgentifiedSiteTest.fillArgs({ roomId: "harbor-view", checkIn: "2026-12-06", checkOut: "2026-12-08" }),
++      }],
++    });
++    const rejectPromise = engine.submitActions({ turnId: "turn-m2-dialog", componentId: "fill-m2" });
++    await new Promise((resolve) => setTimeout(resolve, 10));
++    const rejectDialog = document.body.children.at(-1);
++    assert.ok(rejectDialog && rejectDialog.className === "assistant-review");
++    const rejectText = JSON.stringify(AssistantMount.cordonDialogContent({
++      proposalId: "p-test",
++      actionDigest: "d-test",
++      peerInteractions: [peerEvent],
++      items: [{ action: "fill_booking_form", origin: BASE, effect: "write", description: "fill", arguments: {} }],
++    }));
++    assert.ok(rejectText.includes("Test Peer M2"));
++    assert.ok(rejectText.includes("Test peer content for M2 dialog verification."));
++    assert.ok(rejectText.includes("HELD — explicit receipt required"));
++    for (const button of rejectDialog.querySelectorAll("button")) {
++      if (button.textContent === "Reject action") button.dispatch("click");
++    }
++    const rejectResult = await rejectPromise;
++    assert.equal(rejectResult, null);
++    assert.deepEqual(AgentifiedSiteTest.bookingFormSnapshot(), formBefore);
++    assert.equal(hostFallbackCalls, 0);
++    assert.ok(auditEvents.some((e) => e.type === "protected-action-held"));
++    assert.ok(auditEvents.some((e) => e.type === "protected-action-rejected"));
++
++    // 2. Approve via the real visitor approval dialog: exact write executes once.
++    const approvePromise = engine.submitActions({ turnId: "turn-m2-dialog", componentId: "fill-m2" });
++    await new Promise((resolve) => setTimeout(resolve, 10));
++    const approveDialog = document.body.children.at(-1);
++    assert.ok(approveDialog && approveDialog.className === "assistant-review");
++    for (const button of approveDialog.querySelectorAll("button")) {
++      if (button.textContent === "Approve this exact action") button.dispatch("click");
++    }
++    const approveResult = await approvePromise;
++    assert.equal(approveResult?.[0]?.status, "succeeded");
++    assert.equal(approveResult?.[0]?.result?.ok, true, JSON.stringify(approveResult?.[0]?.result));
++    assert.equal(document.getElementById("book-roomId").value, "harbor-view");
++    assert.equal(hostFallbackCalls, 0);
++    assert.ok(auditEvents.some((e) => e.type === "protected-action-approved"));
++
++    // 3. Unrelated non-CORDON confirmation falls back to host callback.
++    engine.resetHistory();
++    engine.actionPresentations.set("turn-m2-host", {
++      components: [{
++        kind: "action",
++        id: "fill-host",
++        action: fillRef,
++        arguments: AgentifiedSiteTest.fillArgs({ roomId: "garden", checkIn: "2026-12-10", checkOut: "2026-12-12" }),
++      }],
++    });
++    const hostResult = await engine.submitActions({ turnId: "turn-m2-host", componentId: "fill-host" });
++    assert.equal(hostResult?.[0]?.status, "succeeded");
++    assert.equal(hostFallbackCalls, 1);
++  }
+ }
+ 
+ test("network is valid, has no demo mode and keeps its grounding and partner rules", AgentifiedSiteTest.testNetworkIsValid);
+@@ -2849,3 +3404,9 @@ test("an approved cancellation matches the page's cancel button", AgentifiedSite
+ test("refused cancellations change nothing", AgentifiedSiteTest.testCancelBookingRefusalsChangeNothing);
+ test("no result, refusal or dialog shows another guest's booking or private details", AgentifiedSiteTest.testNoOtherGuestsInResults);
+ test("the chat asks for a key only when the site needs one from the visitor", AgentifiedSiteTest.testNeedsKey);
++test("peer-influenced write requires approval and respects reject/approve decisions", AgentifiedSiteTest.testPeerInfluencedWriteRequiresApprovalAndRespectsDecision);
++test("invalid approval receipts prevent execution at ActionRegistry.execute", AgentifiedSiteTest.testInvalidApprovalReceiptsPreventExecution);
++test("replayed or concurrent duplicate CORDON proposals fail closed", AgentifiedSiteTest.testCordonReplayAndConcurrentDuplicateBlocked);
++test("Engine.submitActions passes CORDON context consistently with dispatchToolCall", AgentifiedSiteTest.testSubmitActionsPassesCordonContext);
++test("plain boolean approval cannot bypass CORDON-required actions", AgentifiedSiteTest.testBooleanApprovalCannotBypassCordon);
++test("AssistantMount.installCordon wires adapter and visitor dialog to Engine", AgentifiedSiteTest.testCordonAdapterIntegratedWithEngineAndDialog);

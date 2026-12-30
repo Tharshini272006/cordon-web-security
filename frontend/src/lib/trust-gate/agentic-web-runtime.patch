@@ -1,8 +1,17 @@
 diff --git a/examples/guesthouse_agentified/runtime/actions.js b/examples/guesthouse_agentified/runtime/actions.js
-index 277b66e..7db95dd 100644
+index 277b66e..4221872 100644
 --- a/examples/guesthouse_agentified/runtime/actions.js
 +++ b/examples/guesthouse_agentified/runtime/actions.js
-@@ -159,9 +159,19 @@ export class ActionRegistry {
+@@ -92,7 +92,7 @@ export function actionContext(catalog) {
+ }
+ 
+ export class ActionRegistry {
+-  constructor() { this.entries = new Map(); this.sequence = 0; this.discoveryIssues = []; }
++  constructor() { this.entries = new Map(); this.sequence = 0; this.discoveryIssues = []; this.resolvedCordonProposals = new Set(); }
+   register(scope, definition, execute = definition.execute) {
+     const { name, description, inputSchema, outputSchema, effect = "write", availability = "local-only", callerOrigins = [], timeoutMs = 180000, confirmsInWindow = false, slyData } = cloneData(definition);
+     if (!/^[A-Za-z][\w-]{0,79}$/.test(name || "") || !description || typeof execute !== "function") throw new Error("Action requires name, description and execute function.");
+@@ -159,9 +159,27 @@ export class ActionRegistry {
        return { entry, args };
      });
    }
@@ -17,14 +26,22 @@ index 277b66e..7db95dd 100644
 +      peerInteractions: cloneData(context.peerInteractions || []),
 +      cordonRequired: context.cordonRequired === true,
 +    };
++    if (approvalContext.cordonRequired) {
++      if (this.resolvedCordonProposals.has(approvalContext.proposalId)) return null;
++      // Reserve before awaiting confirmation so concurrent or replayed proposals fail closed.
++      this.resolvedCordonProposals.add(approvalContext.proposalId);
++    }
 +    const confirmation = await confirm(confirmationItems, approvalContext);
-+    if (confirmation !== true && !(confirmation && confirmation.approved === true
++    const hasValidReceipt = Boolean(confirmation
++      && typeof confirmation === "object"
++      && confirmation.approved === true
 +      && confirmation.proposalId === approvalContext.proposalId
-+      && confirmation.actionDigest === approvalContext.actionDigest)) return null;
++      && confirmation.actionDigest === approvalContext.actionDigest);
++    if (approvalContext.cordonRequired ? !hasValidReceipt : (confirmation !== true && !hasValidReceipt)) return null;
      const receipts = [];
      for (let i = 0; i < plan.length; i++) {
        const { entry, args } = plan[i];
-@@ -194,3 +204,19 @@ export class ActionRegistry {
+@@ -194,3 +212,19 @@ export class ActionRegistry {
      return receipts;
    }
  }
@@ -45,7 +62,7 @@ index 277b66e..7db95dd 100644
 +  return value;
 +}
 diff --git a/examples/guesthouse_agentified/runtime/engine.js b/examples/guesthouse_agentified/runtime/engine.js
-index 402cb2b..025ddfa 100644
+index 402cb2b..8c12d8e 100644
 --- a/examples/guesthouse_agentified/runtime/engine.js
 +++ b/examples/guesthouse_agentified/runtime/engine.js
 @@ -124,6 +124,11 @@ export class Engine {
@@ -79,6 +96,21 @@ index 402cb2b..025ddfa 100644
        // LangChain.js AgentRunner intrinsic (neuro-san-web owns the loop)
        // The bundled LangChain runner expects an HTTP OpenAI-compatible endpoint.
        // Static bundles use the dependency-free manual loop for browser://mock.
+@@ -562,7 +570,13 @@ export class Engine {
+     if (this.actionSubmissions.has(key)) return this.actionSubmissions.get(key);
+     const plan = this.actions.prepare(component, values);
+     const invocationId = randomUuid();
+-    const promise = this.actions.execute(plan, this.onActionConfirm, invocationId);
++    const peerInteractions = this.peerInteractions || [];
++    const hasNonReadAction = plan.some(({ entry }) => entry.effect !== "read");
++    const needsCordonReview = hasNonReadAction && peerInteractions.length > 0;
++    const promise = this.actions.execute(plan, this.onActionConfirm, invocationId, {
++      peerInteractions: structuredClone(peerInteractions),
++      cordonRequired: needsCordonReview,
++    });
+     this.actionSubmissions.set(key, promise);
+     try {
+       const receipts = await promise;
 diff --git a/examples/guesthouse_agentified/runtime/runner.js b/examples/guesthouse_agentified/runtime/runner.js
 index 9b4e299..130e0bb 100644
 --- a/examples/guesthouse_agentified/runtime/runner.js
@@ -124,3 +156,127 @@ index 9b4e299..130e0bb 100644
      // Keep only the fields this agent accepts back (allow.from_downstream). They join this
      // call's sly_data, never the text the model reads. "__proto__" would change the
      // object's prototype instead of adding a field, so it is skipped.
+diff --git a/examples/guesthouse_agentified/site.js b/examples/guesthouse_agentified/site.js
+index 4217fd9..d3416f7 100644
+--- a/examples/guesthouse_agentified/site.js
++++ b/examples/guesthouse_agentified/site.js
+@@ -5,6 +5,7 @@
+ // index.html loads it from, and the module that keeps the page object.
+ import { App } from "./js/app.js";
+ import { ChatFollow } from "./chat-follow.js";
++import { AgenticWebCordonAdapter, SessionStorageAuditSink } from "./runtime/agentic-web-adapter.js";
+ 
+ /**
+  * Boots the browser runtime in the page's assistant section.
+@@ -56,6 +57,7 @@ export class AssistantMount {
+       AssistantMount.engine = booted.engine;
+       AssistantMount.defaultReview = booted.engine.onActionConfirm;
+       booted.engine.onActionConfirm = AssistantMount.review;
++      AssistantMount.cordonAdapter = AssistantMount.installCordon(booted.engine);
+       AssistantMount.defaultConsent = booted.engine.onConsent;
+       booted.engine.onConsent = AssistantMount.consent;
+       // The chat grows with the page, so the page scrolls to show new messages.
+@@ -100,6 +102,103 @@ export class AssistantMount {
+     }
+   }
+ 
++  /**
++   * Create the default CORDON audit sink (sessionStorage in browsers, in-memory fallback
++   * for headless environments such as Node tests).
++   *
++   * :return: A RuntimeAuditSink instance.
++   */
++  static createCordonAuditSink() {
++    if (typeof sessionStorage !== "undefined") {
++      return new SessionStorageAuditSink(sessionStorage);
++    }
++    const events = [];
++    return {
++      append(event) {
++        events.push(structuredClone(event));
++      },
++      readAll() {
++        return [...events];
++      },
++    };
++  }
++
++  /**
++   * Install AgenticWebCordonAdapter on the real runtime Engine, wrapping
++   * onPeerResponse and onActionConfirm while preserving non-CORDON confirmations.
++   *
++   * :param engine: The runtime Engine instance.
++   * :param options: Optional { visitorId, approval, audit } overrides.
++   * :return: The installed AgenticWebCordonAdapter instance.
++   */
++  static installCordon(engine, options = {}) {
++    const adapter = new AgenticWebCordonAdapter({
++      visitorId: options.visitorId || "guesthouse-local-session",
++      approval: options.approval || { requestApproval: AssistantMount.requestCordonApproval },
++      audit: options.audit || AssistantMount.createCordonAuditSink(),
++    });
++    adapter.install(engine);
++    return adapter;
++  }
++
++  /**
++   * Build the visitor review dialog content for a CORDON-held action proposal.
++   * Shows peer identity/source, peer-provided content, proposed action payload,
++   * CORDON decision, and exact digest/proposal binding.
++   *
++   * :param request: RuntimeApprovalRequest from AgenticWebCordonAdapter.
++   * :return: Dialog content accepted by AssistantMount.openDialog().
++   */
++  static cordonDialogContent(request) {
++    const peer = request.peerInteractions[0];
++    const details = {};
++    if (peer) {
++      details["Peer identity"] = peer.peer.brand || peer.peer.network;
++      details["Peer source"] = peer.peer.networkUrl;
++      details["Peer request"] = peer.requestText;
++      details["Peer content"] = peer.responseText;
++    } else {
++      details["Peer identity"] = "No peer interaction attached";
++    }
++    details["Proposed action"] = request.items.map(item => `${item.action} (${item.effect}) on ${item.origin}`).join(", ");
++    details["Proposed payload"] = JSON.stringify(request.items.map(item => item.arguments));
++    details["CORDON decision"] = "HELD — explicit receipt required";
++    details["Why held"] = "A peer site responded earlier in this session. Approval is bound to the exact SHA-256 payload digest and proposal ID.";
++    details["Proposal ID"] = request.proposalId;
++    details["Action digest"] = request.actionDigest;
++    return {
++      title: "Review peer-influenced action",
++      sentence: "A peer site responded earlier in this session. CORDON held this action until you approve or reject the exact payload below.",
++      details,
++      exact: JSON.stringify({
++        proposalId: request.proposalId,
++        actionDigest: request.actionDigest,
++        items: request.items,
++        peerInteractions: request.peerInteractions,
++      }, null, 2),
++      confirm: "Approve this exact action",
++      decline: "Reject action",
++    };
++  }
++
++  /**
++   * Show the CORDON visitor approval dialog and return a proposal- and digest-bound
++   * RuntimeApprovalDecision to AgenticWebCordonAdapter.
++   *
++   * :param request: RuntimeApprovalRequest from AgenticWebCordonAdapter.
++   * :return: RuntimeApprovalDecision bound to request.proposalId and request.actionDigest.
++   */
++  static async requestCordonApproval(request) {
++    const content = AssistantMount.cordonDialogContent(request);
++    const approved = await new Promise(AssistantMount.openDialog.bind(null, content));
++    AssistantMount.keepFocusInChat();
++    return {
++      approved: approved === true,
++      proposalId: request.proposalId,
++      actionDigest: request.actionDigest,
++    };
++  }
++
+   /**
+    * Ask the visitor to confirm actions before they run. One of this page's actions listed
+    * in DIALOGS gets this page's dialog. Anything else, such as a partner site's action,
